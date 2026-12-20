@@ -1,0 +1,238 @@
+import os
+import random
+import asyncio
+import requests
+from flask import Flask, request
+from telegram import Update, InlineKeyboardMarkup, InlineKeyboardButton
+from telegram.ext import Application, MessageHandler, CallbackQueryHandler, CommandHandler, filters
+
+TOKEN = "8438559462:AAHUut9RgbHsmEqDxOOY90OZdiQAkgKzfss"
+ADMIN_ID = 7325259543
+PORT = int(os.environ.get("PORT", 10000))
+RENDER_URL = os.environ.get("RENDER_EXTERNAL_URL", "https://ludka-bot-e6ky.onrender.com")
+
+JSONBIN_ID = "6b27286b1b791d55a1ffc8a2"
+JSONBIN_KEY = "$2a$10$atVKnCOWvj/TVIC9tCR5TuYFYu6abESnPBqf4rvTaCyqouhx0sBC6"
+JSONBIN_URL = f"https://api.jsonbin.io/v3/b/{JSONBIN_ID}"
+
+games = {}
+balances = {}
+requests_list = []
+
+def load_data():
+    global balances, requests_list
+    try:
+        r = requests.get(JSONBIN_URL + "/latest", headers={"X-Master-Key": JSONBIN_KEY}, timeout=10)
+        data = r.json().get("record", {})
+        balances = data.get("balances", {})
+        requests_list = data.get("requests", [])
+    except Exception:
+        balances = {}
+        requests_list = []
+
+def save_data():
+    try:
+        payload = {"balances": balances, "requests": requests_list}
+        requests.put(JSONBIN_URL, json=payload, headers={
+            "Content-Type": "application/json",
+            "X-Master-Key": JSONBIN_KEY
+        }, timeout=10)
+    except Exception:
+        pass
+
+load_data()
+
+def gen_prizes():
+    base = ["15"] * 14 + ["25"] * 4 + ["50"] * 3 + ["NFT", "100", "100"]
+    random.shuffle(base)
+    return base
+
+def menu():
+    rows = [
+        [InlineKeyboardButton("Мой баланс", callback_data="balance")],
+        [InlineKeyboardButton("Подать заявку на вывод", callback_data="withdraw")],
+        [InlineKeyboardButton("Мои заявки", callback_data="myreq")]
+    ]
+    return InlineKeyboardMarkup(rows)
+
+async def cmd_start(update: Update, context):
+    user = update.effective_user
+    b = balances.get(str(user.id), {"stars": 0, "nft": 0, "wins": 0})
+    text = (
+        f"Привет, {user.first_name}! 👋\n\n"
+        f"💸 <b>Твой баланс:</b>\n"
+        f"⭐ Звёзды: {b.get('stars', 0)}\n"
+        f"🎁 NFT: {b.get('nft', 0)}\n"
+        f"🏆 Выигрышей 777: {b.get('wins', 0)}\n\n"
+        f"📕 Для вывода нужно подать заявку кнопкой ниже 👇"
+    )
+    await update.message.reply_text(text, parse_mode="HTML", reply_markup=menu())
+
+async def on_dice(update: Update, context):
+    d = update.message.dice
+    if not d or d.emoji != "🎰" or d.value != 64:
+        return
+    user = update.effective_user
+    prizes = gen_prizes()
+    rows = []
+    for i in range(4):
+        row = []
+        for j in range(6):
+            idx = i * 6 + j
+            row.append(InlineKeyboardButton("?", callback_data=f"cell:{idx}"))
+        rows.append(row)
+    markup = InlineKeyboardMarkup(rows)
+    msg = await update.message.reply_text(
+        f"🎉 Поздравляю, {user.first_name}! Выпало 777!\nВыбери клетку:",
+        reply_markup=markup
+    )
+    games[(update.effective_chat.id, msg.message_id)] = {
+        "prizes": prizes,
+        "user_id": user.id,
+        "username": f"@{user.username}" if user.username else user.first_name,
+        "first_name": user.first_name
+    }
+
+async def on_click(update: Update, context):
+    q = update.callback_query
+    data = q.data
+    uid = str(q.from_user.id)
+
+    if data == "balance":
+        b = balances.get(uid, {"stars": 0, "nft": 0, "wins": 0})
+        await q.answer()
+        await q.message.reply_text(
+            f"💸 <b>Твой баланс:</b>\n"
+            f"⭐ Звёзды: {b.get('stars', 0)}\n"
+            f"🎁 NFT: {b.get('nft', 0)}\n"
+            f"🏆 Выигрышей 777: {b.get('wins', 0)}",
+            parse_mode="HTML"
+        )
+        return
+
+    if data == "withdraw":
+        b = balances.get(uid, {"stars": 0, "nft": 0, "wins": 0})
+        if b.get("stars", 0) == 0 and b.get("nft", 0) == 0:
+            await q.answer("У тебя нечего выводить")
+            return
+        uname = f"@{q.from_user.username}" if q.from_user.username else q.from_user.first_name
+        nft_part = ", NFT: " + str(b.get("nft", 0)) if b.get("nft", 0) > 0 else ""
+        num = len(requests_list) + 1
+        req_text = f"Заявка на вывод #{num} принята!\nСумма: {b.get('stars', 0)} ⭐{nft_part}.\nОжидай выдачи администратором"
+        requests_list.append({
+            "num": num,
+            "user_id": uid,
+            "name": q.from_user.first_name,
+            "username": uname,
+            "stars": b.get("stars", 0),
+            "nft": b.get("nft", 0)
+        })
+        balances[uid] = {"stars": 0, "nft": 0, "wins": b.get("wins", 0)}
+        save_data()
+        admin_text = (
+            f"🎁 Заявка на вывод #{num}\n"
+            f"От: {q.from_user.first_name} ({uname})\n"
+            f"⭐ Звёзды: {b.get('stars', 0)}\n"
+            f"🎁 NFT: {b.get('nft', 0)}"
+        )
+        try:
+            await context.bot.send_message(ADMIN_ID, admin_text)
+        except Exception:
+            pass
+        await q.answer("Заявка отправлена!")
+        await q.message.reply_text(f"📩 {req_text}")
+        return
+
+    if data == "myreq":
+        my = [r for r in requests_list if r["user_id"] == uid]
+        if not my:
+            await q.answer()
+            await q.message.reply_text("У тебя пока нет заявок.")
+            return
+        lines = [f"#{r['num']}: {r['stars']} ⭐, NFT: {r['nft']}" for r in my]
+        await q.answer()
+        await q.message.reply_text("📋 Твои заявки:\n" + "\n".join(lines))
+        return
+
+    if not data.startswith("cell:"):
+        return
+    key = (q.message.chat.id, q.message.message_id)
+    game = games.get(key)
+    if not game:
+        await q.answer("Игра не найдена")
+        return
+    if q.from_user.id != game["user_id"]:
+        await q.answer("Эта игра не твоя!")
+        return
+    prizes = game["prizes"]
+    idx = int(data.split(":")[1])
+
+    r = random.random()
+    if r < 0.001 and "NFT" in prizes:
+        prize = "NFT"
+        idx = prizes.index("NFT")
+    elif r < 0.003 and "100" in prizes:
+        prize = "100"
+        idx = prizes.index("100")
+    else:
+        prize = prizes[idx]
+        if prize in ("NFT", "100"):
+            prize = random.choice(["15", "25", "50"])
+
+    b = balances.get(uid, {"stars": 0, "nft": 0, "wins": 0})
+    if prize == "NFT":
+        b["nft"] = b.get("nft", 0) + 1
+    else:
+        b["stars"] = b.get("stars", 0) + int(prize)
+    b["wins"] = b.get("wins", 0) + 1
+    balances[uid] = b
+    save_data()
+
+    await q.answer(f"Приз: {prize}")
+    uname = game["username"]
+    fname = game["first_name"]
+    chat_title = q.message.chat.title or "Личка"
+    rows = []
+    for i in range(4):
+        row = []
+        for j in range(6):
+            k = i * 6 + j
+            text = f"🎯 {prizes[k]}" if k == idx else str(prizes[k])
+            row.append(InlineKeyboardButton(text, callback_data="none"))
+        rows.append(row)
+    new_text = (
+        f"<b>🎉 Поздравляю, {fname}! Выпало 777!</b>\n"
+        f"<b>Твой выигрыш: {prize}</b>\n\n"
+        f"<b>🎁 Приз игрока {fname} ({uname}):</b>\n"
+        f"<b>{prize} ⭐</b>\n"
+        f"<b>📕 Группа: {chat_title}</b>\n\n"
+        f"<b>📩 Администратор уведомлён!</b>\n"
+        f"<b>Чтобы вывести приз, перейди в ЛС бота и подай заявку 🏆</b>"
+    )
+    await q.edit_message_text(text=new_text, parse_mode="HTML", reply_markup=InlineKeyboardMarkup(rows))
+    games.pop(key, None)
+
+app_web = Flask(__name__)
+tg_app = Application.builder().token(TOKEN).build()
+tg_app.add_handler(CommandHandler("start", cmd_start))
+tg_app.add_handler(MessageHandler(filters.Dice.ALL, on_dice))
+tg_app.add_handler(CallbackQueryHandler(on_click))
+
+@app_web.route("/webhook", methods=["POST"])
+def webhook():
+    data = request.get_json(force=True)
+    update = Update.de_json(data, tg_app.bot)
+    asyncio.run(tg_app.process_update(update))
+    return "ok"
+
+@app_web.route("/", methods=["GET"])
+def home():
+    return "Bot is running"
+
+if __name__ == "__main__":
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    loop.run_until_complete(tg_app.initialize())
+    loop.run_until_complete(tg_app.bot.set_webhook(url=f"{RENDER_URL}/webhook"))
+    loop.run_until_complete(tg_app.start())
+    app_web.run(host="0.0.0.0", port=PORT, use_reloader=False)
